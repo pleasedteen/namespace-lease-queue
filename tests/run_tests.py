@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,6 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from nsqueue.queue import Queue  # noqa: E402
 from nsqueue.worker import Worker, spawn_worker_process  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
 
 TIME_BUDGET_SECONDS = 80.0
 _started = time.perf_counter()
@@ -316,12 +319,260 @@ def test_namespace_cap(chk: Check) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+# --------------------------------------------------- 6. 长任务：首次尝试确认
+def test_long_task_first_attempt(chk: Check) -> None:
+    """任务时长超过初始租期，但在配置上限内完成：靠心跳续租由首次尝试确认。"""
+    d, q = fresh_db()
+    try:
+        # 任务 1.2s，初始租期仅 0.4s（不续租必然到期换手）；上限 5s。
+        rid = q.submit(["long-ns"], {"name": "slow-gen", "sleep": 1.2}).request_id
+        child = spawn_worker_process(
+            q.db_path, concurrency=1, lease_seconds=0.4, max_tasks=1,
+            long_task=True, max_task_seconds=5.0, renew_interval=0.15,
+            owner="long-worker",
+        )
+        child.join(timeout=15)
+        chk.that(not child.is_alive(), "长任务 worker 正常退出")
+
+        info = q.get(rid)
+        chk.that(info["confirmed"], "超过初始租期的任务最终被确认")
+        chk.that(info["attempts"] == 1,
+                 f"配置上限内完成，仍由首次尝试确认（attempts={info['attempts']}）")
+        chk.that(info["completed_by"] == "long-worker",
+                 "确认者就是持有续租租约的原 Worker")
+    finally:
+        q.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# ------------------------------------------------------- 7. 长任务：超时腾位
+def test_long_task_timeout(chk: Check) -> None:
+    """超过上限的任务被实际中断并腾出执行位；原请求留原位、占位不动、可即领。"""
+    d, q = fresh_db()
+    try:
+        # 卡死任务睡 5s（上限 0.5s），快任务 0.05s 走另一个执行位。
+        stuck = q.submit(["stuck-ns"], {"name": "stuck", "sleep": 5}).request_id
+        fast = q.submit(["fast-ns"], {"name": "fast", "sleep": 0.05}).request_id
+        stuck_seq = q.get(stuck)["seq"]
+
+        child = spawn_worker_process(
+            q.db_path, concurrency=2, lease_seconds=0.3,
+            long_task=True, max_task_seconds=0.5, renew_interval=0.1,
+            owner="timeout-worker",
+        )
+        # 高频轮询，捕获「首次超时」瞬间：任务第一次被中断时，release_lease
+        # 把 lease_until 置为当前时刻；worker 的重领会立刻刷新它，因此必须
+        # 在两次尝试之间的窗口里抓到这个过期值。
+        expired_at_timeout: Optional[float] = None
+        fast_info = q.get(fast)
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            cur = q.get(stuck)
+            if (
+                cur["attempts"] >= 1
+                and cur["lease_until"] is not None
+                and cur["lease_until"] <= time.time()
+            ):
+                expired_at_timeout = cur["lease_until"]
+                break
+            fast_info = q.get(fast)
+            if fast_info["confirmed"] and expired_at_timeout is not None:
+                break
+            time.sleep(0.005)
+        # 等快任务确认，证明卡死任务超时后执行位确实腾出。
+        fast_deadline = time.time() + 5
+        fast_info = q.get(fast)
+        while time.time() < fast_deadline and not fast_info["confirmed"]:
+            time.sleep(0.02)
+            fast_info = q.get(fast)
+        os.kill(child.pid, signal.SIGTERM)
+        child.join(timeout=10)
+        chk.that(not child.is_alive(), "观察结束后 worker 被正常停止")
+
+        stuck_info = q.get(stuck)
+        chk.that(expired_at_timeout is not None,
+                 "首次超时瞬间租约被置为过期（无需再等一个租期）")
+        chk.that(fast_info["confirmed"],
+                 "超时任务腾出执行位后，同一 worker 的无关快任务继续领取并确认")
+        chk.that(not stuck_info["confirmed"], "超时任务本身没有被确认")
+        chk.that(stuck_info["seq"] == stuck_seq, "超时请求保留在队列原位（seq 不变）")
+        pending = {r["name"]: r["pending"] for r in q.list_namespaces()}
+        chk.that(pending["stuck-ns"] == 1 and pending["fast-ns"] == 0,
+                 "超时不释放占位：stuck-ns 占位保留，已确认的 fast-ns 占位释放")
+
+        # 等 worker 停止后残留的最后一次租约到期，再做接管领取。
+        if stuck_info["lease_until"] is not None:
+            time.sleep(max(0.0, stuck_info["lease_until"] - time.time()) + 0.05)
+        t0 = time.monotonic()
+        takeover = q.claim(lease_seconds=5.0, owner="next-worker")
+        claim_wait = time.monotonic() - t0
+        chk.that(takeover is not None and takeover.request_id == stuck,
+                 "原请求可被重新领取")
+        chk.that(claim_wait < 0.2,
+                 f"接管领取即时完成（{claim_wait * 1000:.0f}ms）")
+        chk.that(takeover.attempt == stuck_info["attempts"] + 1,
+                 "重新领取后 attempts 在原基础上累加")
+        # 伪造旧令牌确认必须被拒，且占位仍在。
+        stale = q.complete(stuck, "0" * 32, {"forged": True})
+        chk.that(stale.status == "invalid_lease",
+                 "旧/伪造令牌的确认被拒绝，不能借超时释放占位")
+        chk.that(q.get(stuck)["confirmed"] is False, "被拒确认没有写入结果")
+        # 合法新尝试确认后占位才释放。
+        ok = q.complete(stuck, takeover.lease_token, {"recovered": True})
+        chk.that(ok.status == "confirmed", "接手尝试持有效令牌确认成功")
+        chk.that(q.conn.execute(
+            "SELECT COUNT(*) AS n FROM req_ns").fetchone()["n"] == 0,
+            "只有合法确认才释放全部命名空间占位")
+    finally:
+        q.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# --------------------------------------------- 8. 长任务：强杀后一个租期接管
+def test_long_task_kill_takeover(chk: Check) -> None:
+    """强杀仍有在途长任务的 Worker：最迟一个租期可重领，旧尝试无法确认/释放。"""
+    d, q = fresh_db()
+    try:
+        # 任务 8s 远大于观察窗口，确保 SIGKILL 时仍在执行、尚未确认。
+        rid = q.submit(["kill-ns"], {"name": "long", "sleep": 8}).request_id
+        lease = 1.0
+        doomed = spawn_worker_process(
+            q.db_path, concurrency=1, lease_seconds=lease,
+            long_task=True, max_task_seconds=30.0, renew_interval=0.3,
+            owner="doomed-long",
+        )
+        # 等待首次领取与至少一次心跳续租。
+        deadline = time.time() + 5
+        info = q.get(rid)
+        while time.time() < deadline and info["status"] != "leased":
+            time.sleep(0.05)
+            info = q.get(rid)
+        chk.that(info["status"] == "leased", "长任务已被领取并处于执行中")
+        first_token = q.conn.execute(
+            "SELECT lease_token FROM requests WHERE id=?", (rid,)
+        ).fetchone()["lease_token"]
+        time.sleep(0.5)  # 让心跳至少续租一次，lease_until 被推后
+        renewed_until = q.get(rid)["lease_until"]
+        chk.that(renewed_until > info["lease_until"],
+                 "心跳确实在推后到期时间（续租生效）")
+
+        os.kill(doomed.pid, signal.SIGKILL)
+        doomed.join(timeout=10)
+        chk.that(not doomed.is_alive(), "在途 worker 已被 SIGKILL 强杀")
+
+        # 强杀后心跳消失：租约最迟一个租期到期即可被重新领取。
+        t0 = time.monotonic()
+        takeover = q.claim(lease_seconds=10.0, owner="restart-worker")
+        while takeover is None and time.monotonic() - t0 < lease + 2.0:
+            time.sleep(0.05)
+            takeover = q.claim(lease_seconds=10.0, owner="restart-worker")
+        waited = time.monotonic() - t0
+        chk.that(takeover is not None and takeover.request_id == rid,
+                 "强杀后原请求最迟一个租期被重新领取")
+        chk.that(waited <= lease + 0.5,
+                 f"重新领取等待 {waited:.2f}s 不超过一个租期（{lease}s）+ 容差")
+        chk.that(takeover.attempt == 2, "接管是第 2 次尝试，attempts 累加")
+
+        # 旧尝试（强杀前的令牌）既不能确认结果，也不能释放占位。
+        stale_complete = q.complete(rid, first_token, {"from": "dead-worker"})
+        chk.that(stale_complete.status == "invalid_lease",
+                 "换手后旧尝试的确认被令牌校验拒绝")
+        chk.that(q.get(rid)["confirmed"] is False, "旧尝试没有写入任何结果")
+        stale_release = q.release_lease(rid, first_token)
+        chk.that(stale_release is False,
+                 "换手后旧尝试无法再改动租约（释放也被令牌拒绝）")
+        chk.that(q.conn.execute(
+            "SELECT COUNT(*) AS n FROM req_ns WHERE request_id=?", (rid,)
+        ).fetchone()["n"] == 1, "换手期间命名空间占位始终保留")
+
+        ok = q.complete(rid, takeover.lease_token, {"by": "restart-worker"})
+        chk.that(ok.status == "confirmed", "新持有者确认成功")
+        chk.that(q.conn.execute(
+            "SELECT COUNT(*) AS n FROM req_ns").fetchone()["n"] == 0,
+            "确认后占位释放，队列排空")
+    finally:
+        q.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# --------------------------- 9. 续租事务数不随在途任务数线性增长（多进程 CLI）
+_RENEWAL_HELPER = r'''
+import sys, time
+sys.path.insert(0, "__ROOT__")
+from nsqueue.queue import Queue
+from nsqueue.worker import Worker
+
+db = sys.argv[1]
+n_inflight = int(sys.argv[2])
+
+def slow_task(payload):
+    time.sleep(1.0)
+    return {"ok": True}
+
+q = Queue(db)
+for i in range(n_inflight):
+    q.submit(["renew-ns-" + str(i)], {"name": "t" + str(i)})
+q.close()
+
+w = Worker(db, concurrency=n_inflight, lease_seconds=0.4,
+           long_task=True, max_task_seconds=30.0, renew_interval=0.15,
+           idle_timeout=2.0, task_fn=slow_task)
+summary = w.run()
+print("SUMMARY", summary["renew_tx"], summary["renewed_rows"],
+      summary["confirmed"])
+'''
+
+
+def test_renewal_transaction_scaling(chk: Check) -> None:
+    """相同租期/观察时长下，续租写事务数不随同一 Worker 的在途任务数增长。"""
+    results: dict[int, tuple[int, int, int]] = {}
+    for n in (1, 8):
+        d = tempfile.mkdtemp(prefix=f"nsqueue-renew{n}-")
+        db = os.path.join(d, "q.db")
+        try:
+            helper = os.path.join(d, "helper.py")
+            with open(helper, "w", encoding="utf-8") as f:
+                f.write(_RENEWAL_HELPER.replace("__ROOT__", str(ROOT)))
+            proc = subprocess.run(
+                [sys.executable, helper, db, str(n)],
+                capture_output=True, text=True, timeout=20,
+            )
+            chk.that(proc.returncode == 0,
+                     f"[在途 {n}] 续租测量子进程正常退出")
+            line = next(
+                (ln for ln in proc.stdout.splitlines()
+                 if ln.startswith("SUMMARY")), None
+            )
+            chk.that(line is not None, f"[在途 {n}] 输出续租统计: {proc.stdout!r}")
+            _, renew_tx, renewed_rows, confirmed = line.split()
+            results[n] = (int(renew_tx), int(renewed_rows), int(confirmed))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    tx1, rows1, conf1 = results[1]
+    tx8, rows8, conf8 = results[8]
+    chk.that(conf1 == 1 and conf8 == 8,
+             f"两组任务全部由首次尝试确认（{conf1}, {conf8}）")
+    chk.that(rows1 >= 2 and rows8 >= 8,
+             "8 个在途任务都被实际续租（renewed_rows 随任务数增长）")
+    # 关键断言：续租写事务数只取决于心跳次数（≈ 任务时长/续租间隔），
+    # 与在途任务数无关——8 个在途任务的事务数与 1 个基本相同。
+    chk.that(abs(tx8 - tx1) <= 1,
+             f"续租写事务数不随在途任务数线性增长（1 任务={tx1} 事务，"
+             f"8 任务={tx8} 事务；续租行数 {rows1} -> {rows8}）")
+
+
 TESTS = [
     ("并行领取（多进程/可配并行度/共享命名空间保序）", test_parallel_claim),
     ("租约换手（到期重领、旧令牌拒认、确认后释放）", test_lease_handover),
     ("强制重启（SIGKILL 后持久化、保序续跑、占位规则）", test_forced_restart),
     ("热点积压（候选检查与积压长度无关、FIFO 排空）", test_hot_backlog),
     ("命名空间容量上限（满载可重试、整项拒绝）", test_namespace_cap),
+    ("长任务模式：超过初始租期仍由首次尝试确认", test_long_task_first_attempt),
+    ("长任务模式：超时实际中断、腾出执行位、请求留原位", test_long_task_timeout),
+    ("长任务模式：强杀后一个租期接管、旧尝试失效", test_long_task_kill_takeover),
+    ("长任务模式：续租写事务数不随在途任务数线性增长",
+     test_renewal_transaction_scaling),
 ]
 
 

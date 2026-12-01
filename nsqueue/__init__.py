@@ -19,6 +19,7 @@ from .queue import (
     RetryableFull,
     SubmitResult,
 )
+from .worker import TaskTimeout, Worker, interruptible_sleep, mock_generate_task
 
 __all__ = [
     "Queue",
@@ -27,4 +28,8 @@ __all__ = [
     "CompleteResult",
     "QueueError",
     "RetryableFull",
+    "Worker",
+    "TaskTimeout",
+    "interruptible_sleep",
+    "mock_generate_task",
 ]

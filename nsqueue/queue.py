@@ -127,6 +127,10 @@ class Queue:
         self._init_lock = threading.Lock()
         # 进程内诊断计数：一次领取中检查过的候选请求数（上界 = 命名空间数）。
         self.candidate_checks = 0
+        # 进程内诊断计数：续租写事务数（每次批量续租计 1，与在途任务数无关），
+        # 以及累计被续租的租约行数。
+        self.renew_tx_count = 0
+        self.renewed_row_count = 0
         self._init_schema()
 
     # ------------------------------------------------------------------ 连接
@@ -405,6 +409,66 @@ class Queue:
             except BaseException:
                 c.execute("ROLLBACK")
                 raise
+
+    # ------------------------------------------------------------- 租约维护
+    def renew_leases(
+        self,
+        renewals: Sequence[tuple[str, str]],
+        lease_seconds: float,
+    ) -> list[str]:
+        """在单条写事务内为同一工作进程的多项在途租约批量续租。
+
+        ``renewals`` 为 ``(request_id, lease_token)`` 序列。仅当令牌仍等于
+        当前持有者的令牌、且请求尚未确认（status='leased'）时才会更新到期
+        时刻；已换手（令牌变了）或已确认的行被跳过。
+
+        无论在途任务有多少，每个心跳周期只产生一条写事务。
+        返回实际被续租成功的 request_id 列表。
+        """
+        if not renewals:
+            return []
+        c = self.conn
+        now = _now()
+        lease_until = now + float(lease_seconds)
+        renewed: list[str] = []
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            for request_id, token in renewals:
+                rc = c.execute(
+                    "UPDATE requests SET lease_until=? "
+                    "WHERE id=? AND lease_token=? AND status='leased'",
+                    (lease_until, request_id, token),
+                ).rowcount
+                if rc == 1:
+                    renewed.append(request_id)
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+        self.renew_tx_count += 1
+        self.renewed_row_count += len(renewed)
+        return renewed
+
+    def release_lease(self, request_id: str, lease_token: str) -> bool:
+        """令牌保护地主动放弃一项租约（任务超时场景）。
+
+        仅把到期时刻置为当前时刻，使其可被立即重新领取；请求本身、入队
+        顺序（seq）与全部命名空间占位保持不变。令牌不匹配（租约已换手）
+        时不做任何改动，返回 False。
+        """
+        c = self.conn
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            rc = c.execute(
+                "UPDATE requests SET lease_until=? "
+                "WHERE id=? AND lease_token=? AND status='leased'",
+                (_now(), request_id, lease_token),
+            ).rowcount
+            c.execute("COMMIT")
+            return rc == 1
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
 
     # ------------------------------------------------------------- 结果确认
     def complete(
